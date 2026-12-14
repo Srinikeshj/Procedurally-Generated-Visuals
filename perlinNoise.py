@@ -8,8 +8,8 @@ HEIGHT = 1080         # Height of the image
 NOISE_SCALE = 2       # Scale of the Perlin noise
 COLOR1 = (9, 58, 119)  # First color #093A77
 COLOR2 = (253, 253, 237)  # Second color #FDFDED
-BLUR_RADIUS = 20      # Radius for the Gaussian blur
-TRANSPARENT_BACKGROUND = True # Set to True for transparent background
+BLUR_RADIUS = 25      # Radius for the Gaussian blur
+TRANSPARENT_BACKGROUND = False  # Set to True for transparent background
 
 # Function to generate Perlin noise
 def generate_perlin_noise(width, height, scale):
@@ -67,5 +67,5 @@ img = Image.fromarray(base_image, mode)
 img = img.filter(ImageFilter.GaussianBlur(radius=BLUR_RADIUS))
 
 # Save the base image
-img.save("base_image.png")
-print("Base image saved as base_image.png")
+img.save("Images/Outputs/perlinNoiseOutput.png")
+print("Base image saved as Images/Outputs/perlinNoiseOutput.png")

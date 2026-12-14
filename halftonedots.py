@@ -1,435 +1,205 @@
 """
 Chromatic Halftone & Edge-Reactive Noise Processor
-Designed as an importable module using only NumPy and Pillow.
+NumPy + Pillow only. Import `apply_chromatic_halftone` or run as a script.
 """
-
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple, Optional
+from typing import Optional, Tuple
+
 import numpy as np
 from PIL import Image, ImageFilter
 
 
-# ==============================================================================
-# Configuration / Dial-In Parameters
-# ==============================================================================
-
-# Dots info
-DOT_SCALE: float = 50.0              # Number of dot tiles across the normalized UV span
-DOT_BASE_RADIUS: float = 1.41421356  # ~sqrt(2), matching shader reference
-DOT_NOISE_MODULATION: float = 0.50   # How strongly noise shrinks/modulates dot radius
-DOT_SOFTNESS: float = 0.08           # Anti-aliased edge transition width (smoothstep)
-DOT_INVERT: bool = False             # True = bright dots on dark; False = dark/colored dots on light
-
-# Chromatic shift (R, G, B tile offset in UV units)
-CHROMA_SHIFT_XY: Tuple[float, float] = (0.0, 1.7)
-CHROMA_STRENGTH: float = 1.0         # Multiplier for R/B channel offset
-
-# Noise (Perlin 2D)
-NOISE_SCALE: float = 0.05            # Spatial frequency of Perlin noise on tile/pixel coords
-NOISE_TIME: float = 0.0              # Optional phase/time offset for animated/procedural variation
-NOISE_SEED: int = 42                 # Seed for permutation table
-NOISE_ABS: bool = True               # Match abs(noise) behavior from reference shader
-
-# Edges, shadows & light response
-EDGE_SENSITIVITY: float = 2.2        # Boosts noise & halftone response where colors/objects meet
-EDGE_BLUR_RADIUS: float = 1.5        # Pre-blur radius (px) for clean edge/gradient detection
-SHADOW_BOOST: float = 1.25           # Increases influence in darker / shadow areas
-LIGHT_POS_NORM: Optional[Tuple[float, float]] = (0.35, 0.35)  # Normalized (x, y) in [0..1], or None
-LIGHT_STRENGTH: float = 0.45         # How much directional/point falloff shapes shading
-
-# Color, background & blur compositing
-COLOR_BLEND: float = 0.85            # 0.0 = pure monochrome/chromatic dots, 1.0 = strongly tinted by source
-SHADOW_TINT_STRENGTH: float = 0.35   # Blends darkened source color into shadow/edge zones
-FINAL_BLUR_RADIUS: float = 0.6       # Post-pass soft blur (px), 0.0 to disable
-BACKGROUND_HEX: Optional[str] = "#04276B"  # Optional hex like "#face8d", or None to blend with source
-TRANSPARENT_BACKGROUND: bool = False # True = keep background transparent without altering its color
-
-
 @dataclass
 class HalftoneConfig:
-    """Optional dataclass wrapper if you prefer passing config objects when importing."""
-    dot_scale: float = DOT_SCALE
-    dot_base_radius: float = DOT_BASE_RADIUS
-    dot_noise_modulation: float = DOT_NOISE_MODULATION
-    dot_softness: float = DOT_SOFTNESS
-    dot_invert: bool = DOT_INVERT
+    # Dot grid
+    dot_scale: float = 100.0            # dot tiles across the short image axis
+    dot_softness: float = 0.10          # anti-aliasing width of each dot
+    ambient_radius: float = 0.35        # dot radius in flat areas (0..~1.2)
+    edge_radius: float = 1.05           # dot radius at full edge focus
 
-    chroma_shift_xy: Tuple[float, float] = CHROMA_SHIFT_XY
-    chroma_strength: float = CHROMA_STRENGTH
+    # Chromatic split (R/B tile offset, in tiles)
+    chroma_shift: Tuple[float, float] = (0.0, 1.7)
 
-    noise_scale: float = NOISE_SCALE
-    noise_time: float = NOISE_TIME
-    noise_seed: int = NOISE_SEED
-    noise_abs: bool = NOISE_ABS
+    # Noise (Perlin, per tile)
+    noise_scale: float = 0.05
+    noise_seed: int = 42
+    noise_amount: float = 1.5           # how strongly noise varies dot size near edges
 
-    edge_sensitivity: float = EDGE_SENSITIVITY
-    edge_blur_radius: float = EDGE_BLUR_RADIUS
-    shadow_boost: float = SHADOW_BOOST
-    light_pos_norm: Optional[Tuple[float, float]] = LIGHT_POS_NORM
-    light_strength: float = LIGHT_STRENGTH
+    # Organic clustering (large-scale Perlin + per-dot randomness)
+    cluster_scale: float = 0.1          # frequency of the clump pattern (lower = bigger clumps)
+    cluster_octaves: int = 3            # detail layers in the clump pattern
+    min_density: float = 0.30           # fraction of dots kept in the sparsest areas
+    edge_density_keep: float = 0.85     # how strongly edges override dropout (1 = never drop)
+    size_variation: float = 0.45        # per-dot random size (+/- fraction)
+    cluster_size_effect: float = 0.5    # clumps also grow/shrink dots
+    jitter: float = 0.35                # random dot offset inside its tile (0..1)
 
-    color_blend: float = COLOR_BLEND
-    shadow_tint_strength: float = SHADOW_TINT_STRENGTH
-    final_blur_radius: float = FINAL_BLUR_RADIUS
-    background_hex: Optional[str] = BACKGROUND_HEX
-    transparent_background: bool = TRANSPARENT_BACKGROUND
+    # Edge focus
+    edge_blur: float = 1.5              # pre-blur (px) for clean gradients
+    edge_spread: float = 8.0            # px the edge influence bleeds outward
+    edge_gain: float = 1.4              # >1 widens/strengthens the focus band
 
-
-# ==============================================================================
-# Perlin 2D Noise (Vectorized NumPy)
-# ==============================================================================
-
-def _fade(t: np.ndarray) -> np.ndarray:
-    """Quintic interpolation curve: 6t^5 - 15t^4 + 10t^3."""
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    # Look
+    flat_dot_strength: float = 0.10     # subtle darkening dots in flat areas
+    highlight: float = 0.85             # brightening of dots near edges
+    brightness: float = 1.0             # global multiplier on the source colors
 
 
-def _lerp(a: np.ndarray, b: np.ndarray, t: np.ndarray) -> np.ndarray:
-    return a + t * (b - a)
-
-
-def _build_perm_table(seed: int) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    p = np.arange(256, dtype=np.int32)
-    rng.shuffle(p)
-    return np.concatenate([p, p])
-
-
-def perlin_noise_2d(
-    x: np.ndarray,
-    y: np.ndarray,
-    seed: int = NOISE_SEED,
-    phase: float = 0.0,
-) -> np.ndarray:
-    """
-    Evaluate 2D Perlin noise on arbitrary-shaped NumPy arrays `x` and `y`.
-    Returns values roughly in [-1, 1].
-    """
-    perm = _build_perm_table(seed)
-
-    # Shift coordinates smoothly with optional phase ("time")
-    xs = x + phase * 0.73
-    ys = y + phase * 1.19
-
-    xi = np.floor(xs).astype(np.int32) & 255
-    yi = np.floor(ys).astype(np.int32) & 255
-
-    xf = xs - np.floor(xs)
-    yf = ys - np.floor(ys)
-
-    u = _fade(xf)
-    v = _fade(yf)
-
-    # 8 gradient directions
-    grads = np.array([
-        [1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0],
-        [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0],
-    ], dtype=np.float32)
-
-    aa = perm[perm[xi] + yi] & 7
-    ab = perm[perm[xi] + yi + 1] & 7
-    ba = perm[perm[xi + 1] + yi] & 7
-    bb = perm[perm[xi + 1] + yi + 1] & 7
-
-    g_aa = grads[aa]
-    g_ab = grads[ab]
-    g_ba = grads[ba]
-    g_bb = grads[bb]
-
-    d_aa = g_aa[..., 0] * xf + g_aa[..., 1] * yf
-    d_ba = g_ba[..., 0] * (xf - 1.0) + g_ba[..., 1] * yf
-    d_ab = g_ab[..., 0] * xf + g_ab[..., 1] * (yf - 1.0)
-    d_bb = g_bb[..., 0] * (xf - 1.0) + g_bb[..., 1] * (yf - 1.0)
-
-    x1 = _lerp(d_aa, d_ba, u)
-    x2 = _lerp(d_ab, d_bb, u)
-    return _lerp(x1, x2, v)
-
-
-# ==============================================================================
-# Image Analysis: Edges, Shadows & Light Map
-# ==============================================================================
-
-def _hex_to_rgb01(hex_str: str) -> np.ndarray:
-    h = hex_str.lstrip("#")
-    if len(h) != 6:
-        raise ValueError(f"Expected 6-digit hex color, got: {hex_str!r}")
-    return np.array(
-        [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)],
-        dtype=np.float32,
-    ) / 255.0
-
-
-def _compute_edge_and_shadow_masks(
-    rgb: np.ndarray,
-    edge_blur_radius: float,
-    shadow_boost: float,
-    light_pos_norm: Optional[Tuple[float, float]],
-    light_strength: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Computes full-resolution maps in [0..1+]:
-      - edge_mask: high where RGB colors or brightness collide/change
-      - shadow_mask: higher in darker areas and away from optional light source
-      - light_map: shading factor influenced by `light_pos_norm`
-    """
-    h, w, _ = rgb.shape
-
-    if edge_blur_radius > 0.0:
-        smooth_img = Image.fromarray(np.clip(rgb * 255.0, 0, 255).astype(np.uint8)).filter(
-            ImageFilter.GaussianBlur(radius=edge_blur_radius)
-        )
-        smooth_rgb = np.asarray(smooth_img, dtype=np.float32) / 255.0
-    else:
-        smooth_rgb = rgb
-
-    # Color-space gradient (captures boundaries even between same-luminance colors)
-    gy_rgb, gx_rgb = np.gradient(smooth_rgb, axis=(0, 1))
-    color_grad = np.sqrt(np.sum(gx_rgb ** 2 + gy_rgb ** 2, axis=-1))
-
-    # Luminance & shadow mask
-    luma = 0.2126 * smooth_rgb[..., 0] + 0.7152 * smooth_rgb[..., 1] + 0.0722 * smooth_rgb[..., 2]
-    shadow_mask = np.clip(1.0 - luma, 0.0, 1.0) ** shadow_boost
-
-    # Optional 2D light source falloff (0..1 across image)
-    if light_pos_norm is not None and light_strength > 0.0:
-        lx, ly = light_pos_norm
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        u_x = xx / max(w - 1, 1)
-        u_y = yy / max(h - 1, 1)
-        dist = np.sqrt((u_x - lx) ** 2 + (u_y - ly) ** 2)
-        # Brighter closer to light; darker/more shadowed further away
-        light_map = np.clip(1.0 - dist * 1.15, 0.0, 1.0)
-        shadow_mask = np.clip(shadow_mask + (1.0 - light_map) * light_strength, 0.0, 1.5)
-    else:
-        light_map = np.clip(luma, 0.0, 1.0)
-
-    # Normalize edge_mask cleanly
-    p99 = np.percentile(color_grad, 99.0)
-    denom = max(float(p99), 1e-5)
-    edge_mask = np.clip(color_grad / denom, 0.0, 2.0)
-
-    return edge_mask, shadow_mask, light_map
-
-
-def _compute_background_alpha(
-    rgb: np.ndarray,
-    src_alpha: Optional[np.ndarray],
-    edge_mask: np.ndarray,
-    shadow_mask: np.ndarray,
-    dots_rgb: np.ndarray,
-) -> np.ndarray:
-    """
-    Computes an alpha channel in [0..1] where uniform background areas become
-    transparent (0.0) while keeping foreground/edges/shadows/dots visible.
-    """
-    h, w, _ = rgb.shape
-
-    # Sample border pixels to estimate dominant background color
-    top_row = rgb[0, :, :]
-    bot_row = rgb[h - 1, :, :]
-    left_col = rgb[:, 0, :]
-    right_col = rgb[:, w - 1, :]
-    border_samples = np.concatenate([top_row, bot_row, left_col, right_col], axis=0)
-    bg_color = np.median(border_samples, axis=0)
-
-    # Distance from estimated background color
-    color_diff = np.linalg.norm(rgb - bg_color[None, None, :], axis=-1)
-
-    # Foreground is high when color differs from border background, edges exist, or shadows/dots are strong
-    fg_from_color = _smoothstep(0.06, 0.22, color_diff)
-    fg_from_edges = _smoothstep(0.05, 0.35, edge_mask)
-    fg_from_shadows = _smoothstep(0.35, 0.85, shadow_mask)
-    dot_intensity = np.mean(dots_rgb, axis=-1) if not DOT_INVERT else (1.0 - np.mean(dots_rgb, axis=-1))
-    fg_from_dots = np.clip(dot_intensity * 0.45, 0.0, 1.0)
-
-    alpha = np.clip(
-        np.maximum.reduce([fg_from_color, fg_from_edges, fg_from_shadows]) * 0.85 + fg_from_dots * 0.35,
-        0.0,
-        1.0,
-    )
-
-    # Smooth alpha slightly to avoid jagged cutouts
-    alpha_img = Image.fromarray(np.clip(alpha * 255.0, 0, 255).astype(np.uint8), mode="L").filter(
-        ImageFilter.GaussianBlur(radius=1.0)
-    )
-    alpha = np.asarray(alpha_img, dtype=np.float32) / 255.0
-
-    if src_alpha is not None:
-        alpha = np.minimum(alpha, src_alpha)
-
-    return alpha
-
-
-# ==============================================================================
-# Core Halftone & Chromatic Dot Generator
-# ==============================================================================
-
-def _smoothstep(edge0: np.ndarray | float, edge1: np.ndarray | float, x: np.ndarray) -> np.ndarray:
-    t = np.clip((x - edge0) / np.maximum(edge1 - edge0, 1e-6), 0.0, 1.0)
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+def _smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / np.maximum(e1 - e0, 1e-6), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
-def _channel_dot_field(
-    uv_x: np.ndarray,
-    uv_y: np.ndarray,
-    focus_weight: np.ndarray,
-    cfg: HalftoneConfig,
-) -> np.ndarray:
-    """
-    Evaluates tiled halftone circle values on `uv_x`, `uv_y`, modulated by
-    Perlin noise concentrated around edges/shadows (`focus_weight`).
-    """
-    cell_x = np.floor(uv_x)
-    cell_y = np.floor(uv_y)
-
-    frac_x = uv_x - cell_x
-    frac_y = uv_y - cell_y
-
-    n = perlin_noise_2d(
-        cell_x * cfg.noise_scale,
-        cell_y * cfg.noise_scale,
-        seed=cfg.noise_seed,
-        phase=cfg.noise_time,
-    )
-    if cfg.noise_abs:
-        n = np.abs(n)
-
-    # Concentrate noise effect where edges / shadows collide
-    effective_n = n * focus_weight
-    radius = cfg.dot_base_radius * np.maximum(0.05, 1.0 - effective_n * cfg.dot_noise_modulation)
-
-    dist_from_center = np.sqrt((frac_x - 0.5) ** 2 + (frac_y - 0.5) ** 2) * 2.0
-    val = _smoothstep(radius, radius + cfg.dot_softness, dist_from_center)
-
-    return 1.0 - val if cfg.dot_invert else val
+def _blur(arr: np.ndarray, radius: float) -> np.ndarray:
+    """Gaussian blur a float array in [0,1] (HxW or HxWx3)."""
+    if radius <= 0:
+        return arr
+    img = Image.fromarray(np.clip(arr * 255, 0, 255).astype(np.uint8))
+    img = img.filter(ImageFilter.GaussianBlur(radius))
+    return np.asarray(img, dtype=np.float32) / 255.0
 
 
+_GRADS = np.array([[1, 1], [-1, 1], [1, -1], [-1, -1],
+                   [1, 0], [-1, 0], [0, 1], [0, -1]], dtype=np.float32)
+
+
+def perlin_noise_2d(x: np.ndarray, y: np.ndarray, seed: int = 42) -> np.ndarray:
+    """Vectorized 2D Perlin noise, roughly in [-1, 1]."""
+    p = np.random.default_rng(seed).permutation(256).astype(np.int32)
+    perm = np.concatenate([p, p])
+
+    xi, yi = np.floor(x).astype(np.int32), np.floor(y).astype(np.int32)
+    xf, yf = x - xi, y - yi
+    xi, yi = xi & 255, yi & 255
+
+    def fade(t): return t * t * t * (t * (t * 6 - 15) + 10)
+
+    def corner(ix, iy, dx, dy):
+        g = _GRADS[perm[perm[ix] + iy] & 7]
+        return g[..., 0] * dx + g[..., 1] * dy
+
+    u, v = fade(xf), fade(yf)
+    top = corner(xi, yi, xf, yf) * (1 - u) + corner(xi + 1, yi, xf - 1, yf) * u
+    bot = corner(xi, yi + 1, xf, yf - 1) * (1 - u) + corner(xi + 1, yi + 1, xf - 1, yf - 1) * u
+    return top * (1 - v) + bot * v
+
+
+def _hash01(ix: np.ndarray, iy: np.ndarray, salt: int) -> np.ndarray:
+    """Deterministic per-tile random value in [0, 1]."""
+    n = (ix.astype(np.uint32) * np.uint32(374761393)
+         + iy.astype(np.uint32) * np.uint32(668265263)
+         + np.uint32((salt * 1013904223) & 0xFFFFFFFF))
+    n = (n ^ (n >> np.uint32(13))) * np.uint32(1274126177)
+    n = n ^ (n >> np.uint32(16))
+    return n.astype(np.float32) / 4294967295.0
+
+
+def _fbm01(x: np.ndarray, y: np.ndarray, octaves: int, seed: int) -> np.ndarray:
+    """Layered Perlin noise remapped to ~[0, 1]."""
+    total, amp, freq, norm = 0.0, 1.0, 1.0, 0.0
+    for i in range(octaves):
+        total = total + amp * perlin_noise_2d(x * freq, y * freq, seed + 17 * i)
+        norm += amp
+        amp *= 0.5
+        freq *= 2.0
+    return np.clip(0.5 + 0.9 * total / norm, 0.0, 1.0)
+
+
+# ------------------------------------------------------------------------------
+# Analysis + dots
+# ------------------------------------------------------------------------------
+def _edge_focus(rgb: np.ndarray, cfg: HalftoneConfig) -> np.ndarray:
+    """Soft 0..1 map that is high on and near color/brightness edges."""
+    gy, gx = np.gradient(_blur(rgb, cfg.edge_blur), axis=(0, 1))
+    grad = np.sqrt((gx ** 2 + gy ** 2).sum(-1))
+    edge = np.clip(grad / max(np.percentile(grad, 99.5), 1e-5), 0, 1)
+    spread = _blur(edge, cfg.edge_spread)
+    spread /= max(spread.max(), 1e-5)
+    return np.clip(np.maximum(edge, spread) * cfg.edge_gain, 0, 1)
+
+
+def _dot_coverage(ux, uy, focus, cfg: HalftoneConfig) -> np.ndarray:
+    """1 inside a dot, 0 outside. Size, density and position vary organically."""
+    cx = np.floor(ux).astype(np.int32)
+    cy = np.floor(uy).astype(np.int32)
+    seed = cfg.noise_seed
+
+    # Smooth Perlin fields sampled per tile
+    detail = np.abs(perlin_noise_2d(cx * cfg.noise_scale, cy * cfg.noise_scale, seed))
+    cluster = _fbm01(cx * cfg.cluster_scale, cy * cfg.cluster_scale, cfg.cluster_octaves, seed + 101)
+
+    # Per-tile randomness
+    r_keep, r_size, r_jx, r_jy = (_hash01(cx, cy, seed + k) for k in range(4))
+
+    # Radius: edge focus * noise, then clump + per-dot variation
+    t = np.clip(focus * (0.4 + detail * cfg.noise_amount), 0, 1)
+    radius = cfg.ambient_radius + (cfg.edge_radius - cfg.ambient_radius) * t
+    radius = radius * (1 - cfg.cluster_size_effect / 2 + cfg.cluster_size_effect * cluster)
+    radius = radius * (1 + cfg.size_variation * (2 * r_size - 1))
+    radius = np.clip(radius, 0.05, 1.25)
+
+    # Position jitter (shrinks as dots fill the tile so they aren't clipped)
+    room = np.clip(1.25 - radius, 0, 1) * cfg.jitter
+    dx = (r_jx - 0.5) * room
+    dy = (r_jy - 0.5) * room
+    dist = np.hypot(ux - cx - 0.5 - dx, uy - cy - 0.5 - dy) * 2.0
+    cov = 1.0 - _smoothstep(radius, radius + cfg.dot_softness, dist)
+
+    # Density: clumps decide where dots survive; edges resist dropout
+    density = cfg.min_density + (1 - cfg.min_density) * _smoothstep(0.25, 0.75, cluster)
+    density = density + (1 - density) * np.clip(focus, 0, 1) * cfg.edge_density_keep
+    return cov * (r_keep < density)
+
+
+# ------------------------------------------------------------------------------
+# Public API
+# ------------------------------------------------------------------------------
 def apply_chromatic_halftone(
     image: Image.Image | str,
     config: Optional[HalftoneConfig] = None,
 ) -> Image.Image:
-    """
-    Apply procedural chromatic halftone dots, edge/shadow-focused Perlin noise,
-    and source-color shading to an image at full resolution.
-
-    Args:
-        image: PIL Image or path to an image file.
-        config: Optional HalftoneConfig instance; defaults to module-level constants.
-
-    Returns:
-        Resulting PIL Image in RGB mode (or RGBA mode when `transparent_background=True`)
-        at the original image's resolution.
-    """
+    """Return a halftoned copy of `image` (RGB, or RGBA if the input had alpha)."""
     cfg = config or HalftoneConfig()
+    img = Image.open(image) if isinstance(image, str) else image
 
-    if isinstance(image, str):
-        raw_img = Image.open(image)
-    else:
-        raw_img = image
-
-    src_alpha: Optional[np.ndarray] = None
-    if raw_img.mode in ("RGBA", "LA") or ("transparency" in raw_img.info):
-        rgba_img = raw_img.convert("RGBA")
-        rgba_arr = np.asarray(rgba_img, dtype=np.float32) / 255.0
-        rgb = rgba_arr[..., :3]
-        src_alpha = rgba_arr[..., 3]
-    else:
-        rgb = np.asarray(raw_img.convert("RGB"), dtype=np.float32) / 255.0
-
+    has_alpha = img.mode in ("RGBA", "LA") or "transparency" in img.info
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+    rgb, alpha = arr[..., :3], arr[..., 3]
     h, w, _ = rgb.shape
 
-    # Aspect-corrected normalized UV coordinates centered at (0, 0)
-    aspect = w / max(h, 1)
+    # Aspect-corrected tile coordinates
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    u = (xx / max(w - 1, 1) - 0.5) * aspect
-    v = (yy / max(h - 1, 1) - 0.5)
+    ux = (xx / max(w - 1, 1) - 0.5) * (w / h) * cfg.dot_scale
+    uy = (yy / max(h - 1, 1) - 0.5) * cfg.dot_scale
 
-    uv_x = u * cfg.dot_scale
-    uv_y = v * cfg.dot_scale
+    focus = _edge_focus(rgb, cfg)
 
-    # Edge, shadow, and light maps
-    edge_mask, shadow_mask, light_map = _compute_edge_and_shadow_masks(
-        rgb=rgb,
-        edge_blur_radius=cfg.edge_blur_radius,
-        shadow_boost=cfg.shadow_boost,
-        light_pos_norm=cfg.light_pos_norm,
-        light_strength=cfg.light_strength,
-    )
+    # One dot field per channel, offset for the chromatic split
+    sx, sy = cfg.chroma_shift
+    cov = np.stack([
+        _dot_coverage(ux - sx, uy - sy, focus, cfg),
+        _dot_coverage(ux,      uy,      focus, cfg),
+        _dot_coverage(ux + sx, uy + sy, focus, cfg),
+    ], axis=-1)
 
-    # Stronger where colors/objects collide (edges) or fall into shadow
-    focus_weight = np.clip(
-        0.25 + edge_mask * cfg.edge_sensitivity + shadow_mask * 0.8,
-        0.0,
-        3.0,
-    )
+    f = focus[..., None]
+    out = np.clip(rgb * cfg.brightness, 0, 1)
+    out = out * (1 - cfg.flat_dot_strength * cov * (1 - f))      # subtle texture in flats
+    out = out + (1 - out) * (cfg.highlight * cov * f)             # bright dots on edges
+    out = np.clip(out, 0, 1)
 
-    sx = cfg.chroma_shift_xy[0] * cfg.chroma_strength
-    sy = cfg.chroma_shift_xy[1] * cfg.chroma_strength
-
-    r_dot = _channel_dot_field(uv_x - sx, uv_y - sy, focus_weight, cfg)
-    g_dot = _channel_dot_field(uv_x, uv_y, focus_weight, cfg)
-    b_dot = _channel_dot_field(uv_x + sx, uv_y + sy, focus_weight, cfg)
-
-    dots_rgb = np.stack([r_dot, g_dot, b_dot], axis=-1)
-
-    # React to original photo colors + shading/edges
-    shaded_base = rgb * np.clip(0.55 + 0.55 * light_map[..., None] - 0.25 * edge_mask[..., None], 0.15, 1.35)
-    shadow_tint = rgb * np.clip(1.0 - cfg.shadow_tint_strength * shadow_mask[..., None], 0.2, 1.0)
-
-    # Combine dots with base image colors
-    colored_dots = dots_rgb * (1.0 - cfg.color_blend) + (dots_rgb * shaded_base) * cfg.color_blend
-    out = np.clip(colored_dots * 0.75 + shadow_tint * 0.25, 0.0, 1.0)
-
-    if cfg.transparent_background:
-        alpha = _compute_background_alpha(
-            rgb=rgb,
-            src_alpha=src_alpha,
-            edge_mask=edge_mask,
-            shadow_mask=shadow_mask,
-            dots_rgb=dots_rgb,
-        )
-        # Preserve original background RGB without tinting/altering its color
-        bg_mask_weight = 1.0 - alpha[..., None]
-        final_rgb = out * alpha[..., None] + rgb * bg_mask_weight
-        rgba_out = np.concatenate([final_rgb, alpha[..., None]], axis=-1)
-        out_img = Image.fromarray(np.clip(rgba_out * 255.0, 0, 255).astype(np.uint8), mode="RGBA")
-    else:
-        if cfg.background_hex is not None:
-            bg = _hex_to_rgb01(cfg.background_hex)
-            # Blend background gently into bright/open dot areas
-            mask_bg = np.clip(np.mean(dots_rgb, axis=-1, keepdims=True) * 0.35, 0.0, 0.65)
-            out = out * (1.0 - mask_bg) + bg * mask_bg
-
-        out_img = Image.fromarray(np.clip(out * 255.0, 0, 255).astype(np.uint8), mode="RGB")
-
-    if cfg.final_blur_radius > 0.0:
-        out_img = out_img.filter(ImageFilter.GaussianBlur(radius=cfg.final_blur_radius))
-
-    return out_img
+    if has_alpha:
+        out = np.concatenate([out, alpha[..., None]], axis=-1)
+    mode = "RGBA" if has_alpha else "RGB"
+    return Image.fromarray((out * 255).astype(np.uint8), mode=mode)
 
 
-# ==============================================================================
-# Example Usage
-# ==============================================================================
-
-# Update configuration values as needed
-DOT_SCALE = 100.0              # Adjust for number of dots
-DOT_BASE_RADIUS = 0.8          # Size of each dot
-COLOR_BLEND = 0.95
-CHROMA_SHIFT_XY = (0.1, 0.1)
-EDGE_SENSITIVITY = 10.0
-SHADOW_BOOST = 1.5
-NOISE_SCALE = 0.04
-DOT_NOISE_MODULATION = 0.2
-FINAL_BLUR_RADIUS = 0.1        # No blur for sharper details
-TRANSPARENT_BACKGROUND = False  # Set True for transparent background with untouched bg color
-
-# Run apply_chromatic_halftone with new config
 if __name__ == "__main__":
-    sample = Image.open("base_image.png")  # Use your actual image path
-    result = apply_chromatic_halftone(sample)
-    result.save("output_chromatic_halftone.png")
-    print("Saved output_chromatic_halftone.png")
+    result = apply_chromatic_halftone("Images/Inputs/test.png")
+    result.save("Images/Outputs/halfToneDotsOutput.png")
+    print("Saved halfToneDotsOutput.png")

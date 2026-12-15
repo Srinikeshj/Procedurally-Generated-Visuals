@@ -8,7 +8,7 @@ The generated files are stored in `Images/Outputs/`, with example source images 
 
 ### Perlin Noise Gradient
 
-**Script:** [`perlinNoise.py`]
+**Script:** [`PerlinNoise.py`]
 
 `perlinNoise.py` generates a 1920 × 1080 abstract gradient from two-dimensional Perlin noise. The script:
 
@@ -33,7 +33,7 @@ The most useful settings are declared near the top of the script:
 
 ### Chromatic Halftone Processor
 
-**Script:** [`halftonedots.py`]
+**Script:** [`HalfToneDots.py`]
 
 `halftonedots.py` turns an existing image into a procedural, noise-modulated halftone composition. It evaluates a grid of dots over the image and adjusts their shape and placement using an edge map, a shadow map, and two-dimensional Perlin noise.
 
